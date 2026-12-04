@@ -1,0 +1,59 @@
+# Standard Python ignores for LEDGERCORE.
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Secrets — never commit real credentials
+.env
+.env.*
+!.env.example
+
+# Local data and scratch space
+var/
+*.sqlite3
+*.db
+.devsupport/
+.tmp/
+
+# Test, coverage and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.hypothesis/
+
+# Load-test reports
+tests/performance/report*.html
+tests/performance/*_stats.csv
+tests/performance/*_failures.csv
+tests/performance/*_exceptions.csv
+
+# Editors and OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+# Temporary pip installation directories
+pip-metadata-*/
+pip-unpack-*/
+
+# Temporary pytest directories
+pytest-of-*/
+
+# Temporary execution directories
+tmp[0-9]*/

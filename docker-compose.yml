@@ -1,0 +1,160 @@
+# LEDGERCORE - reproducible local stack.
+#
+#   docker compose up -d --build     # API + workers + PostgreSQL + Redis
+#   docker compose logs -f api       # follow the API
+#   docker compose run --rm api seed # bootstrap the demo tenant
+#   docker compose down -v           # stop and delete volumes
+#
+# Every credential below is a LOCAL-ONLY development value. Never reuse them
+# anywhere real: production configuration comes from the environment and the
+# application refuses to start in `production` with a weak secret key.
+name: ledgercore
+
+x-ledgercore-env: &ledgercore-env
+  LEDGERCORE_ENVIRONMENT: ${LEDGERCORE_ENVIRONMENT:-local}
+  LEDGERCORE_DATABASE_URL: postgresql+psycopg://ledgercore:${POSTGRES_PASSWORD:-ledgercore_dev}@postgres:5432/ledgercore
+  LEDGERCORE_REDIS_URL: redis://redis:6379/0
+  LEDGERCORE_SECRET_KEY: ${LEDGERCORE_SECRET_KEY:-local-development-secret-key-change-me-please-32}
+  LEDGERCORE_LOG_JSON: ${LEDGERCORE_LOG_JSON:-true}
+  LEDGERCORE_LOG_LEVEL: ${LEDGERCORE_LOG_LEVEL:-INFO}
+  LEDGERCORE_FUNCTIONAL_CURRENCY: BRL
+  LEDGERCORE_METRICS_ENABLED: "true"
+  LEDGERCORE_RATE_LIMIT_ENABLED: ${LEDGERCORE_RATE_LIMIT_ENABLED:-true}
+  LEDGERCORE_BOOTSTRAP_DEMO_DATA: ${LEDGERCORE_BOOTSTRAP_DEMO_DATA:-false}
+  LEDGERCORE_WEBHOOK_SECRET_CURRENT: ${LEDGERCORE_WEBHOOK_SECRET_CURRENT:-whsec_local_dev_secret}
+  LEDGERCORE_OTEL_ENABLED: ${LEDGERCORE_OTEL_ENABLED:-false}
+  # Financial Intelligence layer. Disabled by default: the core is unaffected
+  # by this setting, and enabling it requires the models to be trained first.
+  LEDGERCORE_AI_ENABLED: ${LEDGERCORE_AI_ENABLED:-false}
+  LEDGERCORE_AI_WORKER_ENABLED: ${LEDGERCORE_AI_WORKER_ENABLED:-false}
+  LEDGERCORE_AI_COPILOT_ENABLED: ${LEDGERCORE_AI_COPILOT_ENABLED:-false}
+  LEDGERCORE_AI_LLM_PROVIDER: ${LEDGERCORE_AI_LLM_PROVIDER:-none}
+  LEDGERCORE_AI_LLM_BASE_URL: ${LEDGERCORE_AI_LLM_BASE_URL:-http://127.0.0.1:11434}
+  LEDGERCORE_AI_MLFLOW_ENABLED: ${LEDGERCORE_AI_MLFLOW_ENABLED:-false}
+
+services:
+  postgres:
+    image: postgres:16.4-alpine
+    container_name: ledgercore-postgres
+    environment:
+      POSTGRES_USER: ledgercore
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ledgercore_dev}
+      POSTGRES_DB: ledgercore
+      # Deterministic collation keeps ORDER BY stable across machines.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - timezone=UTC
+      - -c
+      - log_min_duration_statement=500
+    ports:
+      - "${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledgercore -d ledgercore"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: ledgercore-redis
+    command: ["redis-server", "--appendonly", "no", "--save", "", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "${REDIS_PORT:-56380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Without this the builder defaults to no extras and the image ships
+      # without scikit-learn/numpy/shap, so the AI worker fails at runtime with
+      # "No module named 'numpy'". Set LEDGERCORE_EXTRAS="" for a core-only image.
+      args:
+        LEDGERCORE_EXTRAS: ${LEDGERCORE_EXTRAS:-ml}
+    image: ledgercore:local
+    container_name: ledgercore-api
+    environment: *ledgercore-env
+    command: ["api"]
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    restart: unless-stopped
+
+  workers:
+    image: ledgercore:local
+    container_name: ledgercore-workers
+    environment: *ledgercore-env
+    command: ["workers"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    # The image's HEALTHCHECK probes HTTP on :8000, but this container runs
+    # background workers and serves no HTTP. Inheriting it marked a perfectly
+    # healthy worker as "unhealthy". Liveness here is "the process is alive",
+    # which is what the restart policy acts on.
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+  # Optional observability profile: `docker compose --profile observability up -d`
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: ledgercore-prometheus
+    profiles: ["observability"]
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: ledgercore-grafana
+    profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-ledgercore}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  prometheus-data:
+  grafana-data:
