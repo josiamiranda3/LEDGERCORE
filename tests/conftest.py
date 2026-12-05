@@ -1,8 +1,14 @@
+
 """Shared pytest fixtures.
 
 Integration tests run against a real PostgreSQL database
 (``LEDGERCORE_TEST_DATABASE_URL``). Each test gets a schema that is created and
 dropped around it, so tests never leak state into each other.
+
+AI features are disabled by default in the shared test configuration.
+Tests that need AI capabilities must explicitly enable them with model_copy().
+This prevents CI job environment variables from changing default-behaviour
+tests.
 """
 
 from __future__ import annotations
@@ -23,7 +29,10 @@ os.environ.setdefault("LEDGERCORE_LOG_LEVEL", "ERROR")
 os.environ.setdefault("LEDGERCORE_LOG_JSON", "false")
 os.environ.setdefault("LEDGERCORE_RATE_LIMIT_ENABLED", "false")
 os.environ.setdefault("LEDGERCORE_OTEL_ENABLED", "false")
-os.environ.setdefault("LEDGERCORE_SECRET_KEY", "test-secret-key-with-at-least-32-characters-long")
+os.environ.setdefault(
+    "LEDGERCORE_SECRET_KEY",
+    "test-secret-key-with-at-least-32-characters-long",
+)
 os.environ.setdefault("LEDGERCORE_IDEMPOTENCY_TTL_HOURS", "24")
 
 from sqlalchemy import create_engine, text
@@ -37,18 +46,24 @@ TEST_DB_URL = os.environ["LEDGERCORE_TEST_DATABASE_URL"]
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line("markers", "integration: requires a live PostgreSQL instance")
+    config.addinivalue_line(
+        "markers",
+        "integration: requires a live PostgreSQL instance",
+    )
 
 
 def _database_reachable() -> bool:
+    """Check whether the configured PostgreSQL test database is reachable."""
+    engine = create_engine(TEST_DB_URL, pool_pre_ping=True)
+
     try:
-        engine = create_engine(TEST_DB_URL, pool_pre_ping=True)
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        engine.dispose()
         return True
     except Exception:
         return False
+    finally:
+        engine.dispose()
 
 
 DB_AVAILABLE = _database_reachable()
@@ -61,43 +76,80 @@ requires_db = pytest.mark.skipif(
 
 @pytest.fixture(scope="session")
 def test_settings() -> Settings:
-    return Settings(environment="test")
+    """Return an isolated test configuration with optional AI features off.
+
+    Explicit constructor values take precedence over environment variables.
+    Individual AI tests must opt in using model_copy(update={...}).
+    """
+    return Settings(
+        environment="test",
+        ai_enabled=False,
+        ai_copilot_enabled=False,
+        ai_worker_enabled=False,
+        ai_mlflow_enabled=False,
+        ai_auto_activate_models=False,
+        secret_key="test-secret-key-with-at-least-32-characters-long",
+    )
 
 
 @pytest.fixture(scope="session")
 def engine() -> Iterator[Engine]:
     if not DB_AVAILABLE:
         pytest.skip("PostgreSQL is not reachable")
-    eng = create_engine(TEST_DB_URL, pool_pre_ping=True, future=True)
+
+    initial_engine = create_engine(
+        TEST_DB_URL,
+        pool_pre_ping=True,
+        future=True,
+    )
+
     # A dedicated schema per test session keeps parallel runs isolated.
     schema = f"test_{uuid.uuid4().hex[:12]}"
-    with eng.begin() as conn:
+
+    with initial_engine.begin() as conn:
         conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-        conn.execute(text(f'SET search_path TO "{schema}"'))
-    eng = create_engine(
+
+    initial_engine.dispose()
+
+    test_engine = create_engine(
         TEST_DB_URL,
         pool_pre_ping=True,
         future=True,
         connect_args={"options": f"-csearch_path={schema}"},
     )
-    Base.metadata.create_all(eng)
+
+    Base.metadata.create_all(test_engine)
+
     # Install the same database guards the Alembic migration installs, so the
     # tested schema matches the deployed one.
     from ledgercore.shared.database.guards import install_guards
 
-    with eng.begin() as conn:
+    with test_engine.begin() as conn:
         install_guards(conn)
-    yield eng
-    eng.dispose()
-    cleanup = create_engine(TEST_DB_URL, future=True)
-    with cleanup.begin() as conn:
+
+    yield test_engine
+
+    test_engine.dispose()
+
+    cleanup_engine = create_engine(
+        TEST_DB_URL,
+        future=True,
+    )
+
+    with cleanup_engine.begin() as conn:
         conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-    cleanup.dispose()
+
+    cleanup_engine.dispose()
 
 
 @pytest.fixture(scope="session")
 def session_factory(engine: Engine) -> sessionmaker[Session]:
-    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+    return sessionmaker(
+        bind=engine,
+        autoflush=False,
+        expire_on_commit=False,
+        future=True,
+    )
 
 
 @pytest.fixture()
@@ -107,31 +159,58 @@ def session(engine: Engine) -> Iterator[Session]:
     Tables are truncated between tests (CASCADE) to keep them independent while
     reusing the schema, which is much faster than recreating it.
     """
-    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
+    factory = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        expire_on_commit=False,
+        future=True,
+    )
+
     sess = factory()
+
     try:
         yield sess
     finally:
         sess.rollback()
         sess.close()
+
         from sqlalchemy import inspect
 
         with engine.begin() as conn:
             table_names = [
-                t for t in inspect(conn).get_table_names() if t != "alembic_version"
+                table
+                for table in inspect(conn).get_table_names()
+                if table != "alembic_version"
             ]
+
             if table_names:
-                joined = ", ".join(f'"{t}"' for t in table_names)
-                conn.execute(text(f"TRUNCATE {joined} RESTART IDENTITY CASCADE"))
+                joined = ", ".join(
+                    f'"{table}"'
+                    for table in table_names
+                )
+                conn.execute(
+                    text(
+                        f"TRUNCATE {joined} "
+                        "RESTART IDENTITY CASCADE"
+                    )
+                )
 
 
 @pytest.fixture()
-def reference_data(session: Session, test_settings: Settings) -> dict:
+def reference_data(
+    session: Session,
+    test_settings: Settings,
+) -> dict:
     """Seed currencies, providers, risk rules and roles."""
     from ledgercore.bootstrap import bootstrap_reference_data
 
-    result = bootstrap_reference_data(session, test_settings)
+    result = bootstrap_reference_data(
+        session,
+        test_settings,
+    )
+
     session.commit()
+
     return {
         "currencies": result.currencies,
         "providers": result.providers,
@@ -141,7 +220,11 @@ def reference_data(session: Session, test_settings: Settings) -> dict:
 
 
 @pytest.fixture()
-def tenant(session: Session, test_settings: Settings, reference_data: dict) -> dict:
+def tenant(
+    session: Session,
+    test_settings: Settings,
+    reference_data: dict,
+) -> dict:
     """A fully provisioned organization with a user and two funded accounts."""
 
     from ledgercore.modules.accounts.service import AccountService
@@ -149,45 +232,72 @@ def tenant(session: Session, test_settings: Settings, reference_data: dict) -> d
     from ledgercore.modules.organizations.service import OrganizationService
     from ledgercore.modules.transactions.service import TransactionService
 
-    identity = IdentityService(session, test_settings)
+    identity = IdentityService(
+        session,
+        test_settings,
+    )
+
     user = identity.register(
         email=f"owner-{uuid.uuid4().hex[:8]}@example.com",
         password="Str0ngPassw0rd!",
         full_name="Test Owner",
     )
-    organizations = OrganizationService(session, test_settings)
+
+    organizations = OrganizationService(
+        session,
+        test_settings,
+    )
+
     organization = organizations.create(
         slug=f"org-{uuid.uuid4().hex[:10]}",
         legal_name="Test Organization",
         functional_currency="BRL",
-        owner_user_id=user.id,  # create() already enrolls the owner as OWNER
+        owner_user_id=user.id,
     )
+
     identity.assign_role(
-        user_id=user.id, role_code="OWNER", organization_id=organization.id
+        user_id=user.id,
+        role_code="OWNER",
+        organization_id=organization.id,
     )
+
     from ledgercore.bootstrap import bootstrap_organization
 
     # Fee rules are seeded per-tenant in production, but tests that exercise
     # pricing need a clean slate to assert exact resolution.
     bootstrap_organization(
-        session, organization.id, settings=test_settings, with_fee_rules=False
+        session,
+        organization.id,
+        settings=test_settings,
+        with_fee_rules=False,
     )
+
     session.flush()
 
-    accounts = AccountService(session, test_settings)
+    accounts = AccountService(
+        session,
+        test_settings,
+    )
+
     alice = accounts.create(
         organization_id=organization.id,
         account_type="CHECKING",
         currency="BRL",
         display_name="Alice Checking",
     )
+
     bob = accounts.create(
         organization_id=organization.id,
         account_type="WALLET",
         currency="BRL",
         display_name="Bob Wallet",
     )
-    transactions = TransactionService(session, test_settings)
+
+    transactions = TransactionService(
+        session,
+        test_settings,
+    )
+
     transactions.create_deposit(
         organization_id=organization.id,
         account_id=alice.id,
@@ -195,6 +305,7 @@ def tenant(session: Session, test_settings: Settings, reference_data: dict) -> d
         currency="BRL",
         description="seed",
     )
+
     transactions.create_deposit(
         organization_id=organization.id,
         account_id=bob.id,
@@ -202,7 +313,9 @@ def tenant(session: Session, test_settings: Settings, reference_data: dict) -> d
         currency="BRL",
         description="seed",
     )
+
     session.commit()
+
     return {
         "organization": organization,
         "organization_id": organization.id,
@@ -215,7 +328,10 @@ def tenant(session: Session, test_settings: Settings, reference_data: dict) -> d
 
 
 @pytest.fixture()
-def api_client(engine: Engine, test_settings: Settings) -> Iterator:
+def api_client(
+    engine: Engine,
+    test_settings: Settings,
+) -> Iterator:
     """A TestClient wired to the test engine."""
     from fastapi.testclient import TestClient
 
@@ -223,13 +339,21 @@ def api_client(engine: Engine, test_settings: Settings) -> Iterator:
     from ledgercore.shared.database import configure_database
 
     configure_database(engine)
+
     app = create_app(test_settings)
-    with TestClient(app, raise_server_exceptions=False) as client:
+
+    with TestClient(
+        app,
+        raise_server_exceptions=False,
+    ) as client:
         yield client
 
 
 @pytest.fixture()
-def auth_headers(api_client, tenant) -> dict:
+def auth_headers(
+    api_client,
+    tenant,
+) -> dict:
     """Register the tenant owner in the API and return authorized headers."""
     response = api_client.post(
         "/api/v1/auth/login",
@@ -239,6 +363,9 @@ def auth_headers(api_client, tenant) -> dict:
             "organization_id": str(tenant["organization_id"]),
         },
     )
-    assert response.status_code == 200, response.text
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
+    assert response.status_code == 200, response.text
+
+    return {
+        "Authorization": f"Bearer {response.json()['access_token']}"
+    }
