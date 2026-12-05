@@ -191,10 +191,13 @@ class TestMlflowTracker:
 
         fake_connection = FakeConnection()
 
+        def fake_connection_factory(*args, **kwargs):
+            return fake_connection
+
         monkeypatch.setattr(
             http.client,
             "HTTPConnection",
-            lambda *args, **kwargs: fake_connection,
+            fake_connection_factory,
         )
 
         status = MlflowTracker(settings).status()
